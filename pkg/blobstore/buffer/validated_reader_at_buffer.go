@@ -102,6 +102,9 @@ func (b *validatedReaderBuffer) WithTask(task func() error) Buffer {
 	// This buffer is trivially cloneable, so we can run the task in
 	// the foreground.
 	if err := task(); err != nil {
+		// The error buffer replaces this one, so release this
+		// buffer's reference to the reader.
+		b.Discard()
 		return NewBufferFromError(err)
 	}
 	return b

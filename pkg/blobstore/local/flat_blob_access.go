@@ -52,6 +52,16 @@ var (
 		},
 		[]string{"storage_type", "operation"},
 	)
+
+	flatBlobAccessLockWaitsAbandoned = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "buildbarn",
+			Subsystem: "blobstore",
+			Name:      "flat_blob_access_lock_waits_abandoned_total",
+			Help:      "Number of times a call stopped waiting for its turn to take the store's lock exclusively, because its context was done",
+		},
+		[]string{"storage_type", "operation"},
+	)
 )
 
 type flatBlobAccess struct {
@@ -63,6 +73,20 @@ type flatBlobAccess struct {
 
 	lock        *sync.RWMutex
 	refreshLock sync.Mutex
+	// writeTurns holds a token for each call that waits in
+	// lock.Lock(), which no context can end. It holds two, so
+	// that while one writer waits for the readers in progress, the
+	// next one already waits in Lock() and takes the lock the
+	// moment the first releases it, as when every writer waits in
+	// Lock(). With one token, the next writer starts to wait only
+	// once the scheduler runs it, and new readers enter in the
+	// meantime. Every other call that needs the lock exclusively
+	// waits for a token in a select that also watches its context.
+	// Blocked senders on a channel are served in arrival order, so
+	// writers and refreshes take their turns in the order they asked
+	// for them; only the two calls that hold turns can reach Lock()
+	// in either order.
+	writeTurns chan struct{}
 
 	refreshesBlobsGet              prometheus.Observer
 	refreshesBlobsGetFromComposite prometheus.Observer
@@ -74,6 +98,11 @@ type flatBlobAccess struct {
 	refreshesBlobsSizeGet                  prometheus.Observer
 	refreshesBlbosSizeGetFromComposite     prometheus.Observer
 	refreshesBlobsSizeFindMissing          prometheus.Observer
+
+	lockWaitsAbandonedGet              prometheus.Counter
+	lockWaitsAbandonedGetFromComposite prometheus.Counter
+	lockWaitsAbandonedPut              prometheus.Counter
+	lockWaitsAbandonedFindMissing      prometheus.Counter
 }
 
 // NewFlatBlobAccess creates a BlobAccess that forwards all calls to
@@ -87,6 +116,7 @@ func NewFlatBlobAccess(keyLocationMap KeyLocationMap, locationBlobMap LocationBl
 		prometheus.MustRegister(flatBlobAccessRefreshesBlobs)
 		prometheus.MustRegister(flatBlobAccessRefreshesDurationSeconds)
 		prometheus.MustRegister(flatBlobAccessRefreshesSizeBytes)
+		prometheus.MustRegister(flatBlobAccessLockWaitsAbandoned)
 	})
 
 	return &flatBlobAccess{
@@ -96,6 +126,7 @@ func NewFlatBlobAccess(keyLocationMap KeyLocationMap, locationBlobMap LocationBl
 		locationBlobMap: locationBlobMap,
 		digestKeyFormat: digestKeyFormat,
 		lock:            lock,
+		writeTurns:      make(chan struct{}, 2),
 
 		refreshesBlobsGet:              flatBlobAccessRefreshesBlobs.WithLabelValues(storageType, "Get"),
 		refreshesBlobsGetFromComposite: flatBlobAccessRefreshesBlobs.WithLabelValues(storageType, "GetFromComposite"),
@@ -107,11 +138,35 @@ func NewFlatBlobAccess(keyLocationMap KeyLocationMap, locationBlobMap LocationBl
 		refreshesBlobsSizeGet:                  flatBlobAccessRefreshesSizeBytes.WithLabelValues(storageType, "Get"),
 		refreshesBlbosSizeGetFromComposite:     flatBlobAccessRefreshesSizeBytes.WithLabelValues(storageType, "GetFromComposite"),
 		refreshesBlobsSizeFindMissing:          flatBlobAccessRefreshesSizeBytes.WithLabelValues(storageType, "FindMissing"),
+
+		lockWaitsAbandonedGet:              flatBlobAccessLockWaitsAbandoned.WithLabelValues(storageType, "Get"),
+		lockWaitsAbandonedGetFromComposite: flatBlobAccessLockWaitsAbandoned.WithLabelValues(storageType, "GetFromComposite"),
+		lockWaitsAbandonedPut:              flatBlobAccessLockWaitsAbandoned.WithLabelValues(storageType, "Put"),
+		lockWaitsAbandonedFindMissing:      flatBlobAccessLockWaitsAbandoned.WithLabelValues(storageType, "FindMissing"),
 	}
 }
 
 func (ba *flatBlobAccess) getKey(digest digest.Digest) Key {
 	return NewKeyFromString(digest.GetKey(ba.digestKeyFormat))
+}
+
+// lockExclusive takes the write lock. At most two calls wait in
+// lock.Lock() at a time: the others wait for writeTurns, and stop
+// waiting with the context's error when the context is done. Without
+// this, a call whose caller has cancelled stays queued on the lock,
+// holding what it received, until every writer before it has taken the
+// lock. Each writer must wait for the readers in progress to finish, so
+// when lookups are slow the queue of writers grows without bound.
+func (ba *flatBlobAccess) lockExclusive(ctx context.Context, abandoned prometheus.Counter) error {
+	select {
+	case ba.writeTurns <- struct{}{}:
+	case <-ctx.Done():
+		abandoned.Inc()
+		return util.StatusFromContext(ctx)
+	}
+	ba.lock.Lock()
+	<-ba.writeTurns
+	return nil
 }
 
 // finalizePut is called to finalize a write to the data store. This
@@ -155,7 +210,9 @@ func (ba *flatBlobAccess) Get(ctx context.Context, blobDigest digest.Digest) buf
 	// picking up the refresh lock?
 	refreshStart := time.Now()
 
-	ba.lock.Lock()
+	if err := ba.lockExclusive(ctx, ba.lockWaitsAbandonedGet); err != nil {
+		return buffer.NewBufferFromError(err)
+	}
 	location, err = ba.keyLocationMap.Get(key)
 	if err != nil {
 		ba.lock.Unlock()
@@ -183,7 +240,9 @@ func (ba *flatBlobAccess) Get(ctx context.Context, blobDigest digest.Digest) buf
 	b1, b2 := b.CloneStream()
 	return b1.WithTask(func() error {
 		putFinalizer := putWriter(b2)
-		ba.lock.Lock()
+		if err := ba.lockExclusive(ctx, ba.lockWaitsAbandonedGet); err != nil {
+			return util.StatusWrap(err, "Failed to refresh blob")
+		}
 		_, err := ba.finalizePut(putFinalizer, key)
 		if err == nil {
 			ba.refreshesBlobsGet.Observe(1)
@@ -235,7 +294,9 @@ func (ba *flatBlobAccess) GetFromComposite(ctx context.Context, parentDigest, ch
 	ba.refreshLock.Lock()
 	defer ba.refreshLock.Unlock()
 
-	ba.lock.Lock()
+	if err := ba.lockExclusive(ctx, ba.lockWaitsAbandonedGetFromComposite); err != nil {
+		return buffer.NewBufferFromError(err)
+	}
 	parentLocation, err = ba.keyLocationMap.Get(parentKey)
 	if err != nil {
 		ba.lock.Unlock()
@@ -289,7 +350,10 @@ func (ba *flatBlobAccess) GetFromComposite(ctx context.Context, parentDigest, ch
 	}
 
 	// Complete refreshing in case it was performed.
-	ba.lock.Lock()
+	if err := ba.lockExclusive(ctx, ba.lockWaitsAbandonedGetFromComposite); err != nil {
+		bChild.Discard()
+		return buffer.NewBufferFromError(err)
+	}
 	if needsRefresh {
 		parentLocation, err = ba.finalizePut(putFinalizer, parentKey)
 		// Add size metric before refresh
@@ -329,7 +393,10 @@ func (ba *flatBlobAccess) Put(ctx context.Context, blobDigest digest.Digest, b b
 	}
 
 	// Allocate space to store the object.
-	ba.lock.Lock()
+	if err := ba.lockExclusive(ctx, ba.lockWaitsAbandonedPut); err != nil {
+		b.Discard()
+		return err
+	}
 	putWriter, err := ba.locationBlobMap.Put(sizeBytes)
 	ba.lock.Unlock()
 	if err != nil {
@@ -343,7 +410,11 @@ func (ba *flatBlobAccess) Put(ctx context.Context, blobDigest digest.Digest, b b
 	putFinalizer := putWriter(b)
 
 	key := ba.getKey(blobDigest)
-	ba.lock.Lock()
+	if err := ba.lockExclusive(ctx, ba.lockWaitsAbandonedPut); err != nil {
+		// The data is in its block, but no key refers to it.
+		// The space it takes is reclaimed with the block.
+		return err
+	}
 	_, err = ba.finalizePut(putFinalizer, key)
 	ba.lock.Unlock()
 	return err
@@ -404,7 +475,9 @@ func (ba *flatBlobAccess) FindMissing(ctx context.Context, digests digest.Set) (
 	refreshStart := time.Now()
 	blobsRefreshedSuccessfully := 0
 	var blobRefreshSizeBytes int64
-	ba.lock.Lock()
+	if err := ba.lockExclusive(ctx, ba.lockWaitsAbandonedFindMissing); err != nil {
+		return digest.EmptySet, err
+	}
 	for _, blobToRefresh := range blobsToRefresh {
 		if location, err := ba.keyLocationMap.Get(blobToRefresh.key); err == nil {
 			getter, needsRefresh := ba.locationBlobMap.Get(location)
@@ -425,7 +498,9 @@ func (ba *flatBlobAccess) FindMissing(ctx context.Context, digests digest.Set) (
 				// continue to be serviced.
 				putFinalizer := putWriter(b)
 
-				ba.lock.Lock()
+				if err := ba.lockExclusive(ctx, ba.lockWaitsAbandonedFindMissing); err != nil {
+					return digest.EmptySet, err
+				}
 				if _, err := ba.finalizePut(putFinalizer, blobToRefresh.key); err != nil {
 					ba.lock.Unlock()
 					return digest.EmptySet, util.StatusWrapf(err, "Failed to refresh blob %#v", blobToRefresh.digest.String())

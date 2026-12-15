@@ -398,3 +398,40 @@ func TestNewValidatedBufferFromReaderAtDiscard(t *testing.T) {
 
 	buffer.NewValidatedBufferFromReaderAt(reader, 11).Discard()
 }
+
+func TestNewValidatedBufferFromReaderAtWithTask(t *testing.T) {
+	ctrl := gomock.NewController(t)
+
+	t.Run("Success", func(t *testing.T) {
+		reader := mock.NewMockReadAtCloser(ctrl)
+		gomock.InOrder(
+			reader.EXPECT().ReadAt(gomock.Any(), int64(0)).DoAndReturn(func(p []byte, off int64) (int, error) {
+				return copy(p, []byte("Hello")), nil
+			}),
+			reader.EXPECT().Close(),
+		)
+
+		b1, b2 := buffer.NewValidatedBufferFromReaderAt(reader, 5).CloneStream()
+		data, err := b1.WithTask(func() error {
+			b2.Discard()
+			return nil
+		}).ToByteSlice(10)
+		require.NoError(t, err)
+		require.Equal(t, []byte("Hello"), data)
+	})
+
+	t.Run("TaskFailure", func(t *testing.T) {
+		// The error buffer that WithTask() returns replaces the
+		// buffer it was called on, so the reader must be closed
+		// once the clone that the task received is discarded.
+		reader := mock.NewMockReadAtCloser(ctrl)
+		reader.EXPECT().Close()
+
+		b1, b2 := buffer.NewValidatedBufferFromReaderAt(reader, 5).CloneStream()
+		_, err := b1.WithTask(func() error {
+			b2.Discard()
+			return status.Error(codes.Canceled, "context canceled")
+		}).ToByteSlice(10)
+		testutil.RequireEqualStatus(t, status.Error(codes.Canceled, "context canceled"), err)
+	})
+}

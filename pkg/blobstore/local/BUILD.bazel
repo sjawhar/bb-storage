@@ -56,6 +56,7 @@ go_test(
         "block_device_backed_block_allocator_test.go",
         "block_device_backed_location_record_array_test.go",
         "directory_backed_persistent_state_store_test.go",
+        "flat_blob_access_put_lock_test.go",
         "flat_blob_access_test.go",
         "hashing_key_location_map_test.go",
         "hierarchical_cas_blob_access_test.go",
